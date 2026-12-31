@@ -108,7 +108,9 @@ class _HomePageState extends State<HomePage> {
             Padding(padding: const EdgeInsets.symmetric(vertical: 16), child: Text(group.$1, style: Theme.of(context).textTheme.titleLarge)),
             for (final i in group.$2) if (tiles[i].action != null)
               Card(child: ListTile(minVerticalPadding: 16, leading: Icon(tiles[i].icon),
-                title: Text(i == 1 ? '按单收款' : tiles[i].name), trailing: const Icon(Icons.chevron_right), onTap: tiles[i].action)),
+                title: Text(i == 1 ? '按单收款' : tiles[i].name), trailing: const Icon(Icons.chevron_right),
+                onTap: i == 1 ? () => Navigator.push(context, MaterialPageRoute(
+                  builder: (_) => const SalesPage(receivablesOnly: true))) : tiles[i].action)),
           ],
         ]),
         ListView(padding: const EdgeInsets.all(16), children: [
@@ -1005,7 +1007,8 @@ class _SaleEditorPageState extends State<SaleEditorPage> {
 }
 
 class SalesPage extends StatefulWidget {
-  const SalesPage({super.key});
+  const SalesPage({super.key, this.receivablesOnly = false});
+  final bool receivablesOnly;
   @override
   State<SalesPage> createState() => _SalesPageState();
 }
@@ -1024,6 +1027,13 @@ class _SalesPageState extends State<SalesPage> {
   void _refresh() {
     final pending = DatabaseScope.of(context).sales();
     setState(() { _items = pending; });
+  }
+
+  Future<void> _receive(Sale sale) async {
+    final store = DatabaseScope.of(context);
+    await Navigator.push<Sale>(context, MaterialPageRoute(
+      builder: (_) => PaymentPage(sale: sale, store: store)));
+    if (mounted) _refresh();
   }
 
   Future<void> _exportCsv(List<Sale> sales) async {
@@ -1046,10 +1056,10 @@ class _SalesPageState extends State<SalesPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('找单／保存图片'), actions: [
+    appBar: AppBar(title: Text(widget.receivablesOnly ? '按单收款' : '找单／保存图片'), actions: [
       IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '刷新'),
     ]),
-    floatingActionButton: FloatingActionButton.extended(
+    floatingActionButton: widget.receivablesOnly ? null : FloatingActionButton.extended(
       onPressed: () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => const SaleEditorPage()));
         if (mounted) _refresh();
@@ -1057,14 +1067,16 @@ class _SalesPageState extends State<SalesPage> {
     body: FutureBuilder<List<Sale>>(future: _items, builder: (context, snapshot) {
       if (snapshot.hasError) return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [const Text('暂时无法读取，请重试'), TextButton(onPressed: _refresh, child: const Text('重新加载'))]));
       if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
-      final sales = snapshot.data!.where((sale) => '${sale.customerName} ${sale.customerPhone} ${sale.number}'.toLowerCase().contains(_query.toLowerCase())).toList();
+      final sales = snapshot.data!.where((sale) =>
+        (!widget.receivablesOnly || sale.currentDueCents > 0) &&
+        '${sale.customerName} ${sale.customerPhone} ${sale.number}'.toLowerCase().contains(_query.toLowerCase())).toList();
 
       return Column(children: [
         Padding(padding: const EdgeInsets.all(16), child: TextField(controller: _search, decoration: InputDecoration(labelText: '找客户、电话或单号', prefixIcon: const Icon(Icons.search), suffixIcon: _query.isEmpty ? null : IconButton(tooltip: '清空搜索', icon: const Icon(Icons.close), onPressed: () { _search.clear(); setState(() => _query = ''); })), onChanged: (value) => setState(() => _query = value.trim()))),
-        if (sales.isEmpty) Padding(padding: const EdgeInsets.all(16), child: Text(_query.isEmpty ? '还没有销售单，点击“新开单”开始。' : '没有找到匹配单据，请修改或清空搜索。')),
+        if (sales.isEmpty) Padding(padding: const EdgeInsets.all(16), child: Text(_query.isEmpty ? (widget.receivablesOnly ? '没有待收款的销售单。' : '还没有销售单，点击“新开单”开始。') : '没有找到匹配单据，请修改或清空搜索。')),
         Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: Wrap(spacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
           Text('共 ${sales.length} 单'),
-          TextButton.icon(onPressed: sales.isEmpty || _exporting ? null : () async {
+          if (!widget.receivablesOnly) TextButton.icon(onPressed: sales.isEmpty || _exporting ? null : () async {
             setState(() => _exporting = true);
             try { await _exportCsv(sales); } catch (e) { if (context.mounted) await _error(context, e); }
             finally { if (mounted) setState(() => _exporting = false); }
@@ -1082,7 +1094,11 @@ class _SalesPageState extends State<SalesPage> {
               Text('当前版本 ${sale.revision}'),
               Wrap(spacing: 16, children: [Text('合同 ¥${Fixed.format(sale.payableCents, decimals: 2)}'),
                 Text(sale.currentDueCents == 0 ? '本单已结清' : '未收 ¥${Fixed.format(sale.currentDueCents, decimals: 2)}', style: const TextStyle(fontWeight: FontWeight.bold))]),
-              const Text('查看单据与保存图片 ›'),
+              if (widget.receivablesOnly)
+                FilledButton.tonalIcon(onPressed: () => _receive(sale),
+                  icon: const Icon(Icons.payments_outlined), label: const Text('收款'))
+              else
+                const Text('查看单据与保存图片 ›'),
             ]))));
         })),
       ]);
@@ -1103,6 +1119,7 @@ class SaleDetailPage extends StatefulWidget {
 class _SaleDetailPageState extends State<SaleDetailPage> {
   late Sale _sale = widget.sale;
   bool _busy = false;
+  InvoiceFontSize _invoiceFontSize = InvoiceFontSize.standard;
 
   Future<void> _transferCredit(PendingSaleRefund refund, CustomerCreditStore store) async {
     if (_busy) return;
@@ -1150,9 +1167,9 @@ class _SaleDetailPageState extends State<SaleDetailPage> {
     if (_busy) return;
     setState(() { _busy = true; _savingImages = true; _imageStatus = '销售单已保存，正在保存图片…'; });
     try {
-      final key = '${_sale.id}:${_sale.revision}:${_sale.receivedCents}:${_sale.creditAppliedCents}:${_sale.transferredCents}:${_sale.refundedCents}';
+      final key = '${_sale.id}:${_sale.revision}:${_sale.receivedCents}:${_sale.creditAppliedCents}:${_sale.transferredCents}:${_sale.refundedCents}:${_invoiceFontSize.name}';
       if (_imageSnapshotKey != key) { _savedImagePages.clear(); _imageSnapshotKey = key; }
-      final pages = await InvoicePdf.images(_sale);
+      final pages = await InvoicePdf.images(_sale, fontSize: _invoiceFontSize);
       final remaining = List.generate(pages.length, (i) => i).where((i) => !_savedImagePages.contains(i)).toList();
       final result = await ImageAlbum.save(pages, '${_sale.number}-v${_sale.revision}', indices: remaining);
       _savedImagePages.addAll(result.saved.where(remaining.contains));
@@ -1202,7 +1219,7 @@ class _SaleDetailPageState extends State<SaleDetailPage> {
   Future<void> _sharePdf() async {
     setState(() => _busy = true);
     try {
-      await InvoicePdf.shareInvoice(_sale);
+      await InvoicePdf.shareInvoice(_sale, fontSize: _invoiceFontSize);
     } catch (e) { if (mounted) await _error(context, e); }
     finally { if (mounted) setState(() => _busy = false); }
   }
@@ -1210,7 +1227,7 @@ class _SaleDetailPageState extends State<SaleDetailPage> {
   Future<void> _shareImages() async {
     setState(() => _busy = true);
     try {
-      final images = await InvoicePdf.images(_sale);
+      final images = await InvoicePdf.images(_sale, fontSize: _invoiceFontSize);
       final directory = await getTemporaryDirectory();
       final files = <XFile>[];
       for (var i = 0; i < images.length; i++) {
@@ -1245,8 +1262,34 @@ class _SaleDetailPageState extends State<SaleDetailPage> {
         Text('NO.${sale.number}'),
         Text('版本 ${sale.revision}${widget.historical ? '（历史快照，只读）' : '（当前有效）'}'),
         Text('客户：${sale.customerName}'),
+        if (sale.customerAddress.trim().isNotEmpty) Text('收货地址：${sale.customerAddress}'),
         Text('销售日期：${sale.date}'),
         Text('合同金额 ¥${Fixed.format(sale.payableCents, decimals: 2)} · 未收 ¥${Fixed.format(sale.currentDueCents, decimals: 2)}', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+        if (!widget.historical && sale.currentDueCents > 0)
+          FilledButton.tonalIcon(onPressed: _busy ? null : _receive,
+            icon: const Icon(Icons.payments), label: const Text('登记后续收款')),
+        Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('单据字号（图片和 PDF）'),
+            Wrap(spacing: 8, children: [
+              for (final (size, label) in const [
+                (InvoiceFontSize.small, '小'),
+                (InvoiceFontSize.standard, '标准'),
+                (InvoiceFontSize.large, '大'),
+              ]) ChoiceChip(label: Text(label), selected: _invoiceFontSize == size,
+                onSelected: _busy ? null : (selected) {
+                  if (!selected) return;
+                  setState(() {
+                    _invoiceFontSize = size;
+                    _savedImagePages.clear();
+                    _imageSnapshotKey = null;
+                    _imageStatus = '字号已调整，保存或分享时会使用新字号';
+                  });
+                }),
+            ]),
+          ],
+        ))),
         Card(child: ListTile(title: Text(_imageStatus))),
         FilledButton.icon(onPressed: _busy ? null : _saveImages, icon: const Icon(Icons.save_alt), label: Text(_savedImagePages.isEmpty ? '保存图片' : '重试未保存图片')),
         FilledButton.tonalIcon(onPressed: _busy ? null : _shareImages,
@@ -1338,8 +1381,6 @@ class _SaleDetailPageState extends State<SaleDetailPage> {
           onPressed: _busy ? null : () => Navigator.push(context, MaterialPageRoute(builder: (_) =>
             CustomerCreditPage(customerId: sale.customerId, store: creditStore))),
           icon: const Icon(Icons.account_balance_wallet_outlined), label: const Text('查看客户余额与明细')),
-        if (!widget.historical) FilledButton.tonalIcon(onPressed: _busy || sale.currentDueCents == 0 ? null : _receive,
-          icon: const Icon(Icons.payments), label: const Text('登记后续收款')),
         if (!widget.historical && fulfillment != null && inventory != null) ...[
           const SizedBox(height: 12),
           FilledButton.icon(
