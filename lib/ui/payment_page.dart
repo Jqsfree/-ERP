@@ -2,6 +2,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import '../application/sales_store.dart';
 import '../application/payment_request_store.dart';
+import '../domain/finance.dart';
 import '../domain/models.dart';
 import '../domain/money.dart';
 import '../domain/payment_request.dart';
@@ -24,9 +25,17 @@ class _PaymentPageState extends State<PaymentPage> {
   bool _posted = false;
   bool _exit = false;
   String? _error;
+  bool get _needsRecovery => _error?.startsWith('无法确认') == true;
+  bool get _canEdit => !_busy && _request == null && !_posted && !_needsRecovery;
   PaymentRequestStore get _requests => widget.store as PaymentRequestStore;
   @override void initState() { super.initState(); _recover(); }
   @override void dispose() { _amount.dispose(); super.dispose(); }
+
+  void _fillRemaining() {
+    if (!_canEdit || _sale.currentDueCents <= 0) return;
+    FocusScope.of(context).unfocus();
+    _amount.text = Fixed.format(_sale.currentDueCents, decimals: 2);
+  }
 
   Future<void> _recover() async {
     setState(() { _busy = true; _error = null; });
@@ -64,7 +73,7 @@ class _PaymentPageState extends State<PaymentPage> {
   }
 
   Future<void> _newPayment() async {
-    if (_busy) return;
+    if (_busy || _needsRecovery) return;
     setState(() => _busy = true);
     try {
       if (_request?.status == 'pending') await _requests.cancelPaymentRequest(_key);
@@ -88,13 +97,13 @@ class _PaymentPageState extends State<PaymentPage> {
       if (!_posted) {
         final current = await widget.store.saleById(_sale.id);
         if (current == null) throw StateError('找不到销售单，请返回重新查询。');
+        if (!mounted) return;
         if (_request != null && _request!.revision != current.revision) throw StateError('单据版本已变化，请取消未入账请求后重新填写。');
         final cents = Fixed.parse(_amount.text, decimals: 2);
         if (current.revision != _sale.revision || current.currentDueCents != _sale.currentDueCents) {
           setState(() => _sale = current);
           throw StateError('单据金额已变化，请核对最新未收后再次确认。');
         }
-        if (!mounted) return;
         final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
           title: const Text('核对本次收款'),
           content: SingleChildScrollView(child: Text('客户：${_sale.customerName}\n单号：${_sale.number}\n本次收到：¥${Fixed.format(cents, decimals: 2)}\n收款方式：$_method\n登记后未收：¥${Fixed.format(_sale.currentDueCents - cents, decimals: 2)}\n请确认款项已经实际收到。')),
@@ -128,12 +137,17 @@ class _PaymentPageState extends State<PaymentPage> {
   @override Widget build(BuildContext context) => PopScope(canPop: _exit,
     onPopInvokedWithResult: (didPop, result) { if (!didPop) _leave(); }, child: Scaffold(
       appBar: AppBar(leadingWidth: 92, leading: TextButton(onPressed: _busy ? null : _leave, child: const Text('返回')), title: const Text('登记收款')),
-      body: AbsorbPointer(absorbing: _busy || _request != null || _posted, child: Form(key: _form, child: ListView(padding: const EdgeInsets.all(16), children: [
+      body: Form(key: _form, child: ListView(padding: const EdgeInsets.all(16), children: [
         Text('客户：${_sale.customerName}'), Text('单号：${_sale.number}'),
         Text('本单剩余未收：¥${Fixed.format(_sale.currentDueCents, decimals: 2)}', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
         if (_request != null) Card(child: Padding(padding: const EdgeInsets.all(12), child: Text(_posted ? '上次收款已入账，请勿重复登记。下面显示的是上次收款。' : '已恢复未完成收款，请先核对结果。金额与渠道已锁定，可重试或取消未入账请求。'))),
-        const SizedBox(height: 20),
-        TextFormField(controller: _amount, decoration: const InputDecoration(labelText: '本次收款金额（元）', helperText: '填写这一次实际收到的钱'),
+        const SizedBox(height: 12),
+        if (_request == null && !_posted && _sale.currentDueCents > 0)
+          Align(alignment: Alignment.centerLeft, child: FilledButton.tonalIcon(
+            onPressed: _canEdit ? _fillRemaining : null, icon: const Icon(Icons.payments_outlined),
+            label: const Text('填入全部未收金额'))),
+        TextFormField(controller: _amount, enabled: _canEdit,
+          decoration: const InputDecoration(labelText: '本次收款金额（元）', helperText: '可手动填写部分收款'),
           keyboardType: const TextInputType.numberWithOptions(decimal: true), autovalidateMode: AutovalidateMode.onUserInteraction,
           validator: (v) { if (_posted) return null; try {
             final n = Fixed.parse(v ?? '', decimals: 2);
@@ -142,18 +156,24 @@ class _PaymentPageState extends State<PaymentPage> {
             return null;
           } on FormatException catch (e) { return e.message; } }),
         const SizedBox(height: 20),
-        DropdownButtonFormField<String>(key: ValueKey(_method), initialValue: _method, isExpanded: true,
-          decoration: const InputDecoration(labelText: '收款方式'), items: ['微信','支付宝','现金','银行转账','其他'].map((m) => DropdownMenuItem(value: m, child: Text(m))).toList(),
-          onChanged: (v) { if (v != null) _method = v; }),
+        Text('收款方式', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          for (final method in FinanceMath.methods)
+            ChoiceChip(label: Text(method), selected: _method == method,
+              onSelected: _canEdit ? (selected) {
+                if (selected) setState(() => _method = method);
+              } : null),
+        ]),
         const SizedBox(height: 20), const Text('登记成功后不会自动另存图片，可返回单据详情保存最新图片。'),
-      ]))),
+      ])),
       bottomNavigationBar: SafeArea(child: Padding(padding: EdgeInsets.fromLTRB(16,8,16,8 + MediaQuery.viewInsetsOf(context).bottom),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           if (_error != null) Padding(padding: const EdgeInsets.only(bottom: 8), child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
-          if (_request != null) OutlinedButton(onPressed: _busy ? null : _newPayment,
+          if (_request != null) OutlinedButton(onPressed: _busy || _needsRecovery ? null : _newPayment,
             child: Text(_posted ? '登记另一笔收款' : '取消未入账请求并重填')),
-          FilledButton(onPressed: _busy ? null : (_error?.startsWith('无法确认') == true ? _recover : _submit),
-            child: Text(_busy ? '处理中…' : _error?.startsWith('无法确认') == true ? '重新查询收款结果' : _posted ? '刷新并返回单据' : '核对收款')),
+          FilledButton(onPressed: _busy ? null : (_needsRecovery ? _recover : _submit),
+            child: Text(_busy ? '处理中…' : _needsRecovery ? '重新查询收款结果' : _posted ? '刷新并返回单据' : '核对收款')),
         ]))),
     ));
 }

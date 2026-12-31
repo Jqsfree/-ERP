@@ -57,6 +57,9 @@ void main() {
       expect(find.textContaining('上次收款已入账'), findsOneWidget);
       expect(find.text('核对收款'), findsNothing);
       expect(find.text('登记另一笔收款'), findsOneWidget);
+      expect(find.text('填入全部未收金额'), findsNothing);
+      expect(tester.widget<TextFormField>(find.byType(TextFormField)).enabled, isFalse);
+      expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '现金')).onSelected, isNull);
       expect((await tester.runAsync(() => db.saleById(sale.id)))!.receivedCents, 2000);
     } finally {
       await tester.pumpWidget(const SizedBox());
@@ -86,12 +89,24 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: Builder(builder: (ctx) => Scaffold(body: TextButton(
         onPressed: () => Navigator.push(ctx, MaterialPageRoute(builder: (_) => PaymentPage(sale: sale, store: db))), child: const Text('打开'))))));
       await tester.tap(find.text('打开')); await settle();
+      await tester.tap(find.text('填入全部未收金额'));
+      await tester.pump();
+      expect(tester.widget<TextFormField>(find.byType(TextFormField)).controller!.text, '100.00');
+      expect((await tester.runAsync(() => db.saleById(sale.id)))!.receivedCents, 0);
+      await tester.tap(find.text('核对收款')); await settle();
+      expect(find.textContaining('登记后未收：¥0.00'), findsOneWidget);
+      await tester.tap(find.text('返回修改')); await settle();
       await tester.enterText(find.byType(TextFormField), '101');
       await tester.tap(find.text('核对收款')); await settle();
       expect(find.text('不能超过本单剩余未收'), findsOneWidget);
       await tester.enterText(find.byType(TextFormField), '20');
+      final cash = find.widgetWithText(ChoiceChip, '现金');
+      await tester.ensureVisible(cash);
+      await tester.tap(cash);
+      await tester.pump();
       await tester.tap(find.text('核对收款')); await settle();
       expect(find.textContaining('登记后未收：¥80.00'), findsOneWidget);
+      expect(find.textContaining('收款方式：现金'), findsOneWidget);
       await tester.tap(find.text('返回修改')); await settle();
       expect((await tester.runAsync(() => db.saleById(sale.id)))!.receivedCents, 0);
       await tester.runAsync(() async => (await db.db).execute("CREATE TRIGGER fail_payment_ui BEFORE INSERT ON payments BEGIN SELECT RAISE(ABORT, 'failure'); END"));
@@ -104,7 +119,16 @@ void main() {
       await tester.tap(find.text('核对收款')); await settle();
       await tester.tap(find.text('确认收款')); await settle();
       expect((await tester.runAsync(() => db.saleById(sale.id)))!.receivedCents, 2000);
+      final payments = await tester.runAsync(() async =>
+        (await db.db).query('payments', where: 'sale_id=?', whereArgs: [sale.id]));
+      expect(payments!.single['method'], '现金');
       expect(find.text('打开'), findsOneWidget);
+      await tester.tap(find.text('打开')); await settle();
+      await tester.tap(find.text('登记另一笔收款')); await settle();
+      await tester.tap(find.text('填入全部未收金额'));
+      await tester.pump();
+      expect(tester.widget<TextFormField>(find.byType(TextFormField)).controller!.text, '80.00');
+      expect((await tester.runAsync(() => db.saleById(sale.id)))!.receivedCents, 2000);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() async { await db.close(); await dir.delete(recursive: true); });
