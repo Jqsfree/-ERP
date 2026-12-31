@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check project Flutter version
         run: |
           grep -q '"flutter": "3.47.9"' .fvmrc
@@ -39,7 +39,7 @@ jobs:
         run: flutter test --reporter expanded --coverage
       - name: Upload test coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kaibao-test-coverage
           path: coverage/lcov.info
@@ -50,7 +50,7 @@ jobs:
       - name: Build Android debug APK
         run: flutter build apk --debug
       - name: Upload installable debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kaibao-sales-debug-apk
           path: build/app/outputs/flutter-apk/app-debug.apk

@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Verify main, exact commit and unused version
@@ -107,7 +107,7 @@ jobs:
           (cd build/release-candidate && sha256sum kaibao-sales-release.apk > SHA256SUMS.txt)
           printf 'commit=%s\nversion=%s\nsigning_cert_sha256=%s\n' "$SOURCE_SHA" "$SOURCE_VERSION" "$signer" > build/release-candidate/SOURCE.txt
       - name: Upload verified release candidate (not a public release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verified-signed-android-candidate
           path: |
