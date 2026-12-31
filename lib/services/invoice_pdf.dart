@@ -46,9 +46,18 @@ class InvoicePdf {
   static Future<List<Uint8List>> images(Sale sale,
       {InvoiceFontSize fontSize = InvoiceFontSize.standard}) async {
     const pageItems = 9;
-    final pages = (sale.lines.length / pageItems).ceil().clamp(1, 1 << 30);
-    return [for (var page = 0; page < pages; page++)
-      await _pagePng(sale, page, pages, pageItems, fontSize.scale)];
+    final mainPages = (sale.lines.length / pageItems).ceil().clamp(1, 1 << 30);
+    final continuation = continuationLines(sale, fontSize: fontSize);
+    const continuationPageItems = 24;
+    final extraPages = (continuation.length / continuationPageItems).ceil();
+    final textScale = fontSize.scale;
+    return [
+      for (var page = 0; page < mainPages; page++)
+        await _pagePng(sale, page, mainPages, pageItems, mainPages + extraPages, textScale),
+      for (var page = 0; page < extraPages; page++)
+        await _continuationPng(sale, continuation.skip(page * continuationPageItems).take(continuationPageItems).toList(),
+          mainPages + page + 1, mainPages + extraPages, textScale),
+    ];
   }
 
   static Future<void> printInvoice(Sale sale,
@@ -64,7 +73,7 @@ class InvoicePdf {
   }
 
   static Future<Uint8List> _pagePng(Sale sale, int page, int pages,
-      int pageItems, double textScale) async {
+      int pageItems, int totalPages, double textScale) async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     canvas.scale(2.0);
@@ -82,7 +91,7 @@ class InvoicePdf {
     final address = sale.customerAddress.trim().replaceAll(RegExp(r'\s+'), ' ');
     text('收货地址：${address.isEmpty ? "—" : address}', 24, 144, 1032,
       fontSize: 15, maxLines: 2);
-    if (pages > 1) text('第 ${page + 1} / $pages 页', 896, 92, 150, fontSize: 13);
+    if (totalPages > 1) text('第 ${page + 1} / $totalPages 页', 896, 92, 150, fontSize: 13);
 
     const top = 187.0;
     const headerH = 36.0;
@@ -169,6 +178,83 @@ class InvoicePdf {
     image.dispose();
     picture.dispose();
     if (data == null) throw StateError('PDF 页渲染失败');
+    return data.buffer.asUint8List();
+  }
+
+  // The compact original form stays intact. Full-text continuation sheets are
+  // appended whenever a field would be clipped, or stock returns exist.
+  static bool _fits(String text, double width, double fontSize, int maxLines) {
+    final painter = TextPainter(text: TextSpan(text: text, style: TextStyle(fontSize: fontSize)),
+      textDirection: TextDirection.ltr, maxLines: maxLines, ellipsis: '…')..layout(maxWidth: width);
+    final fits = !painter.didExceedMaxLines;
+    painter.dispose();
+    return fits;
+  }
+
+  static List<String> continuationLines(Sale sale,
+      {InvoiceFontSize fontSize = InvoiceFontSize.standard}) {
+    final rows = <String>[];
+    final textScale = fontSize.scale;
+    void full(String label, String value) {
+      rows.add(label);
+      // Preserve line boundaries and Unicode code points. Fit each emitted row
+      // against the same rendering width; never apply ellipsis to source text.
+      for (final paragraph in value.split('\n')) {
+        final runes = paragraph.runes.toList();
+        if (runes.isEmpty) { rows.add(''); continue; }
+        var start = 0;
+        while (start < runes.length) {
+          var end = (start + 48).clamp(start + 1, runes.length);
+          var part = String.fromCharCodes(runes.sublist(start, end));
+          while (!_fits(part, 1020, 16 * textScale, 1) && end > start + 1) {
+            end--;
+            part = String.fromCharCodes(runes.sublist(start, end));
+          }
+          rows.add(part);
+          start = end;
+        }
+      }
+    }
+    void check(String label, String value, double width, double font, int maxLines) {
+      if (!_fits(value, width, font * textScale, maxLines) || value.contains('\n')) full(label, value);
+    }
+    check('客户姓名（完整）', '客户：${sale.customerName}', 680, 17, 1);
+    if (sale.customerPhone.isNotEmpty) full('客户电话', sale.customerPhone);
+    final address = sale.customerAddress.trim().replaceAll(RegExp(r'\s+'), ' ');
+    check('收货地址（完整）', '收货地址：${address.isEmpty ? "—" : address}', 1032, 15, 2);
+    check('单据备注（完整）', '单据备注：${sale.note}', 1030, 14, 1);
+    for (var i = 0; i < sale.lines.length; i++) {
+      final line = sale.lines[i];
+      for (final item in [(1, '型号', line.code), (2, '规格', line.specification), (8, '备注', line.note)]) {
+        final width = _columns[item.$1 + 1] - _columns[item.$1] - 6;
+        final wrap = !_fits(item.$3, width, 15 * textScale, 1);
+        check('第 ${i + 1} 行 ${item.$2}（完整）', item.$3, width, wrap ? 11 : 15, wrap ? 2 : 1);
+      }
+    }
+    if (sale.returnedLengthMilli != 0 || sale.returnedAreaMicro != 0) {
+      full('累计实物退货（按此单据版本的读取时点；独立于资金退款）',
+        '${Fixed.format(sale.returnedLengthMilli, decimals: 3)} 米 / '
+        '${Fixed.format(sale.returnedAreaMicro, decimals: 6)} ㎡');
+    }
+    return rows;
+  }
+
+  static Future<Uint8List> _continuationPng(Sale sale, List<String> rows, int page, int pages,
+      double textScale) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(2.0);
+    canvas.drawRect(const Rect.fromLTWH(0, 0, _width, _height), Paint()..color = Colors.white);
+    _text(canvas, '凯堡软装销售单 · 附页', 24, 30, 1030, fontSize: 26 * textScale, center: true);
+    _text(canvas, 'NO.${sale.number} · 版本 ${sale.revision} · 第 $page / $pages 页',
+      24, 80, 1030, fontSize: 17 * textScale);
+    for (var i = 0; i < rows.length; i++) {
+      _text(canvas, rows[i], 24, 115 + i * 25.0, 1020, fontSize: 16 * textScale);
+    }
+    final picture = recorder.endRecording();
+    final image = await picture.toImage((_width * 2).toInt(), (_height * 2).toInt());
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose(); picture.dispose();
+    if (data == null) throw StateError('单据附页渲染失败');
     return data.buffer.asUint8List();
   }
 
